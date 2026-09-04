@@ -13,13 +13,26 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with Workout Manager.  If not, see <http://www.gnu.org/licenses/>.
 
+# Standard Library
+import datetime
+
+# Django
+from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
+
 # Third Party
 from rest_framework import serializers
 
 # wger
+from wger.core.models import UserProfile
 from wger.manager.api.consts import BASE_CONFIG_FIELDS
 from wger.manager.api.fields import DecimalOrIntegerField
 from wger.manager.api.validators import validate_requirements
+from wger.manager.consts import (
+    WEIGHT_UNIT_KG,
+    WEIGHT_UNIT_LB,
+)
 from wger.manager.models import (
     Day,
     MaxRepetitionsConfig,
@@ -38,6 +51,42 @@ from wger.manager.models import (
     WorkoutLog,
     WorkoutSession,
 )
+
+
+def profile_weight_unit_id(profile) -> int:
+    """Map a user profile's kg/lb preference to the WeightUnit PK used by routines."""
+    return WEIGHT_UNIT_KG if profile.use_metric else WEIGHT_UNIT_LB
+
+
+def apply_profile_weight_unit(serializer, validated_data, profile) -> None:
+    """
+    Default weight_unit from the profile when the client omitted it.
+
+    The model default is kg, so ``validated_data`` always has a unit after
+    validation. Inspect ``initial_data`` so an explicit kg/lb (or null) is
+    kept. Used only from ``create()`` so PATCH/edits do not clobber stored
+    units if the profile later changes.
+    """
+    initial = getattr(serializer, 'initial_data', None)
+    if initial is not None and 'weight_unit' in initial:
+        return
+    if profile is None:
+        return
+
+    validated_data.pop('weight_unit', None)
+    validated_data['weight_unit_id'] = profile_weight_unit_id(profile)
+
+
+def _user_from_validated_data(validated_data, serializer):
+    """Resolve the owning user from create() kwargs, then the request."""
+    user = validated_data.get('user')
+    if user is None and validated_data.get('user_id') is not None:
+        user = User.objects.filter(pk=validated_data['user_id']).first()
+    if user is None:
+        request = serializer.context.get('request')
+        if request is not None and getattr(request.user, 'is_authenticated', False):
+            user = request.user
+    return user
 
 
 class RoutineSerializer(serializers.ModelSerializer):
@@ -353,6 +402,12 @@ class SlotEntrySerializer(serializers.ModelSerializer):
             'config',
         )
 
+    def create(self, validated_data):
+        slot = validated_data.get('slot')
+        profile = slot.day.routine.user.userprofile if slot is not None else None
+        apply_profile_weight_unit(self, validated_data, profile)
+        return super().create(validated_data)
+
 
 class SetConfigDataSerializer(serializers.Serializer):
     """
@@ -423,18 +478,120 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
     Workout session serializer
     """
 
+    # Write-only compatibility with the pre-2.7 API, remove in 2.8. The app
+    # queues its offline writes with the column names it had at the time, so
+    # uploads written before the update still arrive in the old shape.
+    LEGACY_FIELDS = ('date', 'time_start', 'time_end')
+
     class Meta:
         model = WorkoutSession
         fields = (
             'id',
             'routine',
             'day',
-            'date',
             'notes',
             'impression',
-            'time_start',
-            'time_end',
+            'datetime_start',
+            'datetime_end',
         )
+
+    def validate(self, attrs):
+        """
+        Run the model validation on the interval the request would end up with
+
+        Sessions stored before the limit was introduced, or before it was lowered,
+        stay editable as long as the request leaves their times alone.
+        """
+        start = attrs.get('datetime_start')
+        end = attrs.get('datetime_end') if 'datetime_end' in attrs else None
+        if self.instance:
+            start = start or self.instance.datetime_start
+            if 'datetime_end' not in attrs:
+                end = self.instance.datetime_end
+            if (start, end) == (self.instance.datetime_start, self.instance.datetime_end):
+                return attrs
+        else:
+            start = start or timezone.now()
+
+        try:
+            WorkoutSession(datetime_start=start, datetime_end=end).clean()
+        except DjangoValidationError as e:
+            raise serializers.ValidationError({'datetime_end': e.messages})
+
+        return attrs
+
+    def to_internal_value(self, data):
+        return super().to_internal_value(self._translate_legacy_input(data))
+
+    def _translate_legacy_input(self, data):
+        """
+        Compose datetime_start/datetime_end out of the deprecated triple
+
+        Only components the request did not send are taken from the instance, so
+        a PATCH that just sets time_end keeps the day and start time it had. Values
+        sent in the new format always win. The wall times resolve in the owner's
+        zone: a queued 07:00 is the user's 07:00, whatever zone the request
+        happens to run in.
+        """
+        if not any(key in data for key in self.LEGACY_FIELDS):
+            return data
+
+        tz = self._owner_zone()
+        data = data.copy()
+        date = self._legacy_value('date', data, serializers.DateField)
+        time_start = self._legacy_value('time_start', data, serializers.TimeField)
+        time_end = self._legacy_value('time_end', data, serializers.TimeField)
+
+        local_start = (
+            timezone.localtime(self.instance.datetime_start, tz)
+            if self.instance and self.instance.datetime_start
+            else None
+        )
+        if date is None:
+            date = local_start.date() if local_start else timezone.localdate(timezone=tz)
+        if 'time_start' not in data:
+            time_start = local_start.time() if local_start else datetime.time()
+        if 'time_end' not in data and self.instance and self.instance.datetime_end:
+            time_end = timezone.localtime(self.instance.datetime_end, tz).time()
+
+        if 'datetime_start' not in data:
+            data['datetime_start'] = timezone.make_aware(
+                datetime.datetime.combine(date, time_start or datetime.time()), tz
+            )
+        if 'datetime_end' not in data:
+            end = None
+            if time_end:
+                end = timezone.make_aware(datetime.datetime.combine(date, time_end), tz)
+                if time_start and time_end < time_start:
+                    end += datetime.timedelta(days=1)
+            data['datetime_end'] = end
+
+        return data
+
+    def _owner_zone(self):
+        """The owner's timezone, falling back to the active one when unknown"""
+        if self.instance:
+            return self.instance.user.userprofile.zone_info
+        user_id = self.context.get('user_id')
+        if user_id is None:
+            request = self.context.get('request')
+            if request is not None and request.user.is_authenticated:
+                user_id = request.user.pk
+        if user_id is None:
+            return timezone.get_current_timezone()
+        return UserProfile.objects.get(user_id=user_id).zone_info
+
+    @staticmethod
+    def _legacy_value(key, data, field_class):
+        """Parse one deprecated value, reporting errors under its own key"""
+
+        if data.get(key) in (None, ''):
+            return None
+
+        try:
+            return field_class().to_internal_value(data[key])
+        except serializers.ValidationError as e:
+            raise serializers.ValidationError({key: e.detail})
 
 
 class OwnerScopedSessionField(serializers.PrimaryKeyRelatedField):
@@ -489,6 +646,12 @@ class WorkoutLogSerializer(serializers.ModelSerializer):
             'rest',
             'rest_target',
         )
+
+    def create(self, validated_data):
+        user = _user_from_validated_data(validated_data, self)
+        profile = getattr(user, 'userprofile', None)
+        apply_profile_weight_unit(self, validated_data, profile)
+        return super().create(validated_data)
 
 
 class LogDisplaySerializer(serializers.Serializer):
